@@ -506,6 +506,9 @@ export function KakeiboLiffApp() {
   const [receiptNoteDeletedKeys, setReceiptNoteDeletedKeys] = React.useState<
     Record<string, boolean>
   >({});
+  const [receiptHistory, setReceiptHistory] = React.useState<Pick<
+    DashboardData, "month" | "carriedExpenseTotals"
+  > | null>(null);
   const [carriedReceiptNotes, setCarriedReceiptNotes] = React.useState<
     DashboardReceiptNote[]
   >([]);
@@ -595,6 +598,8 @@ export function KakeiboLiffApp() {
     try {
       const idToken = getLiffIdToken();
       const response = await fetch(`/api/dashboard?month=${dashboardMonth}`, {
+        // 月を戻したときも直前の確認・解除を反映する。
+        cache: "no-store",
         headers: idToken
           ? {
               Authorization: `Bearer ${idToken}`,
@@ -617,6 +622,9 @@ export function KakeiboLiffApp() {
         setRentDraft(data.rent ?? defaultRentDraft());
         setSavedReceiptNotes(data.receiptNotes);
         setCarriedReceiptNotes(data.carriedReceiptNotes ?? []);
+        setReceiptHistory(data.source === "live"
+          ? { month: data.month, carriedExpenseTotals: data.carriedExpenseTotals }
+          : null);
         setCurrentUser(data.currentUser);
 
         if (data.source === "live") {
@@ -855,271 +863,250 @@ export function KakeiboLiffApp() {
     return Array.from(userMap.values()).slice(0, 2);
   }, [expenses, visibleDashboardUsers]);
   const receiptNoteSummaries = React.useMemo(() => {
-    const expenseAmountMap = new Map<string, number>();
-    const rows: ReceiptNoteRow[] = [];
-    // 外食貯金の自動行抑止に使う「アクティブな保存済みノート」だけのキー
-    const activeReceiptNoteKeys = new Set<string>();
-    // 自動集計由来（source: summary）の保存済みノートがあるカテゴリー。
-    // 精算カテゴリーはこの集合にある月は再導出しない（削除済みノートの復活防止を含む）
-    const summaryNoteCategories = new Set<ReceiptNoteCategory>();
+    function buildMonthRows(
+      month: string,
+      notes: DashboardReceiptNote[],
+      expenseAmountMap: Map<string, number>,
+    ) {
+      const diningAmount = (id: string, name: string) =>
+        month === dashboardMonth
+          ? computedDiningSavingAmount(id, name)
+          : budget - (expenseAmountMap.get(createReceiptExpenseKey("外食費用", id)) ?? 0);
+      const rows: ReceiptNoteRow[] = [];
+      // 外食貯金の自動行抑止に使う「アクティブな保存済みノート」だけのキー
+      const activeReceiptNoteKeys = new Set<string>();
+      // 自動集計由来（source: summary）の保存済みノートがあるカテゴリー。
+      // 精算カテゴリーはこの集合にある月は再導出しない（削除済みノートの復活防止を含む）
+      const summaryNoteCategories = new Set<ReceiptNoteCategory>();
 
+      for (const receiptNote of notes) {
+        if (receiptNote.source !== "manual") {
+          summaryNoteCategories.add(receiptNote.category);
+        }
+
+        if (!receiptNote.isActive) {
+          continue;
+        }
+
+        activeReceiptNoteKeys.add(`${receiptNote.category}:${receiptNote.userId}`);
+        activeReceiptNoteKeys.add(`${receiptNote.category}:${receiptNote.userName}`);
+
+        const isSettlement = receiptNote.category === "shoppingSettlement" || receiptNote.category === "travelSettlement";
+        const settlementExpenseCategory = receiptNote.category === "shoppingSettlement" ? "買い物費用" : "旅行費用";
+        const settlementTotals = isSettlement && receiptNoteUsers.length === 2
+          ? receiptNoteUsers.map((user) => expenseAmountMap.get(createReceiptExpenseKey(settlementExpenseCategory, user.id)) ?? 0)
+          : undefined;
+        // 同額（精算不要）のときは返金者を入れ替えず、保存済みのユーザーを保つ（確認が消えないように）
+        const computedRefundUser = !settlementTotals
+          ? undefined
+          : settlementTotals[0] === settlementTotals[1]
+            ? receiptNoteUsers.find((user) => user.id === receiptNote.userId) ?? receiptNoteUsers[1]
+            : settlementTotals[0] < settlementTotals[1]
+              ? receiptNoteUsers[0]
+              : receiptNoteUsers[1];
+        const followsSettlement = Boolean(computedRefundUser && !receiptNote.amountLocked && !receiptNote.received);
+        const noteUser = followsSettlement && computedRefundUser
+          ? { id: computedRefundUser.id, name: receiptNoteUserNames[receiptNote.id] ?? computedRefundUser.name }
+          : { id: receiptNote.userId, name: receiptNoteUserNames[receiptNote.id] ?? receiptNote.userName };
+        const noteConfirmations = followsSettlement && computedRefundUser?.id !== receiptNote.userId
+          ? {}
+          : mergeRowConfirmations(
+              receiptNote.confirmations ?? {},
+              receiptNoteConfirmOverrides[receiptNote.id],
+              currentUser?.id,
+            );
+
+        // 未固定ノートは保存額ではなく現在の算出額に追従させる
+        let noteAmount = receiptNote.amount;
+        if (!receiptNote.amountLocked && !receiptNote.received && receiptNote.category === "diningSaving") {
+          noteAmount = diningAmount(receiptNote.userId, receiptNote.userName);
+        } else if (followsSettlement && settlementTotals) {
+          noteAmount = Math.round(Math.abs(settlementTotals[0] - settlementTotals[1]) / 2);
+        }
+
+        rows.push({
+          key: receiptNote.id,
+          id: receiptNote.id,
+          month,
+          category: receiptNote.category,
+          user: noteUser,
+          amount: receiptNoteAmounts[receiptNote.id] ?? noteAmount,
+          amountLocked: receiptNote.amountLocked,
+          received: receiptNote.received,
+          createdAt: receiptNote.createdAt,
+          confirmations: noteConfirmations,
+          isManual: receiptNote.source === "manual",
+        });
+      }
+
+      for (const category of receiptNoteCategories) {
+        if (month !== dashboardMonth && category.value === "travelSettlement") {
+          continue;
+        }
+        // その他カテゴリーは家賃の自動行だけを導出する（明細追加の手動行は保存済みノート側で表現される）
+        if (!category.expenseCategory) {
+          if (category.value !== "other" || !rent || rent.amount <= 0) {
+            continue;
+          }
+          // 実体化済み・削除済み（source: summary のノートが存在する月）は再導出しない
+          if (summaryNoteCategories.has(category.value)) {
+            continue;
+          }
+          const key = createReceiptNoteKey(month, category.value, "家賃代");
+          if (receiptNoteDeletedKeys[key]) {
+            continue;
+          }
+          rows.push({
+            key,
+            month,
+            category: category.value,
+            user: {
+              id: "rent",
+              name: receiptNoteUserNames[key] ?? "家賃代",
+            },
+            amount: receiptNoteAmounts[key] ?? rent.amount,
+            confirmations: mergeRowConfirmations(
+              {},
+              receiptNoteConfirmOverrides[key],
+              currentUser?.id,
+            ),
+            isManual: false,
+          });
+          continue;
+        }
+
+        const isDiningSaving = category.value === "diningSaving";
+
+        // 買い物・旅行の精算は @集計 と同じく「支払額が少ない側が差額の半分を返金する」1 行にする
+        if (!isDiningSaving) {
+          // 保存済みの自動集計ノートがその月の精算を表現しているときは再導出しない
+          if (
+            receiptNoteUsers.length < 2 ||
+            summaryNoteCategories.has(category.value)
+          ) {
+            continue;
+          }
+
+          const [firstUser, secondUser] = receiptNoteUsers;
+          const firstTotal =
+            expenseAmountMap.get(
+              createReceiptExpenseKey(category.expenseCategory, firstUser.id),
+            ) ?? 0;
+          const secondTotal =
+            expenseAmountMap.get(
+              createReceiptExpenseKey(category.expenseCategory, secondUser.id),
+            ) ?? 0;
+          const refundAmount = Math.round(Math.abs(firstTotal - secondTotal) / 2);
+
+          // 支払額が同額なら精算不要（@集計の「精算の必要はありません」と同じ）。
+          // 「精算不要」表示は保存済みノートが 0 円になった場合だけ
+          if (refundAmount === 0) {
+            continue;
+          }
+
+          const payer = firstTotal < secondTotal ? firstUser : secondUser;
+          const key = createReceiptNoteKey(month, category.value, payer.name);
+          if (receiptNoteDeletedKeys[key]) {
+            continue;
+          }
+
+          rows.push({
+            key,
+            month,
+            category: category.value,
+            user: {
+              id: payer.id,
+              name: receiptNoteUserNames[key] ?? payer.name,
+            },
+            amount: receiptNoteAmounts[key] ?? refundAmount,
+            confirmations: mergeRowConfirmations(
+              {},
+              receiptNoteConfirmOverrides[key],
+              currentUser?.id,
+            ),
+            isManual: false,
+          });
+          continue;
+        }
+
+        // 外食貯金はユーザーごとに行を作る
+        for (const user of receiptNoteUsers) {
+          const key = createReceiptNoteKey(month, category.value, user.name);
+          // 外食貯金は 0 円・マイナスでも常時表示するため、アクティブな保存済みノートが
+          // あるときだけ抑止する（論理削除済みノート・削除済みキーでは抑止しない）
+          if (
+            activeReceiptNoteKeys.has(`${category.value}:${user.id}`) ||
+            activeReceiptNoteKeys.has(`${category.value}:${user.name}`)
+          ) {
+            continue;
+          }
+
+          const defaultAmount = diningAmount(user.id, user.name);
+          const userName = receiptNoteUserNames[key] ?? user.name;
+
+          rows.push({
+            key,
+            month,
+            category: category.value,
+            user: {
+              id: user.id,
+              name: userName,
+            },
+            amount: receiptNoteAmounts[key] ?? defaultAmount,
+            confirmations: mergeRowConfirmations(
+              {},
+              receiptNoteConfirmOverrides[key],
+              currentUser?.id,
+            ),
+            isManual: false,
+          });
+        }
+      }
+      return rows;
+    }
+
+    const rows: ReceiptNoteRow[] = [];
+    if (receiptHistory?.month === dashboardMonth) {
+      const notesByMonth = new Map<string, DashboardReceiptNote[]>();
+      for (const note of carriedReceiptNotes) {
+        const notes = notesByMonth.get(note.month) ?? [];
+        notes.push(note);
+        notesByMonth.set(note.month, notes);
+      }
+      // 支出も保存ノートもない月にも、未確認の外食貯金や家賃があり得る。
+      for (
+        let month = RECEIPT_NOTE_START_MONTH;
+        month < dashboardMonth;
+        month = shiftYearMonth(month, 1)
+      ) {
+        const amounts = new Map(
+          (receiptHistory.carriedExpenseTotals[month] ?? []).map((entry) =>
+            [createReceiptExpenseKey(entry.category, entry.userId), entry.amount] as const,
+          ),
+        );
+        for (const row of buildMonthRows(month, notesByMonth.get(month) ?? [], amounts)) {
+          if (row.category !== "other" && row.amount === 0) {
+            continue;
+          }
+          if (visibleDashboardUsers.length && visibleDashboardUsers.every(
+            (user) => user.id in row.confirmations,
+          )) {
+            continue;
+          }
+          rows.push({ ...row, isCarried: true });
+        }
+      }
+    }
+
+    const amounts = new Map<string, number>();
     for (const expense of expenses) {
       const key = createReceiptExpenseKey(expense.category, getExpensePayerKey(expense));
-      expenseAmountMap.set(key, (expenseAmountMap.get(key) ?? 0) + expense.amount);
+      amounts.set(key, (amounts.get(key) ?? 0) + expense.amount);
     }
-
-    for (const receiptNote of savedReceiptNotes) {
-      if (receiptNote.source !== "manual") {
-        summaryNoteCategories.add(receiptNote.category);
-      }
-
-      if (!receiptNote.isActive) {
-        continue;
-      }
-
-      activeReceiptNoteKeys.add(`${receiptNote.category}:${receiptNote.userId}`);
-      activeReceiptNoteKeys.add(`${receiptNote.category}:${receiptNote.userName}`);
-
-      const isSettlement = receiptNote.category === "shoppingSettlement" || receiptNote.category === "travelSettlement";
-      const settlementExpenseCategory = receiptNote.category === "shoppingSettlement" ? "買い物費用" : "旅行費用";
-      const settlementTotals = isSettlement && receiptNoteUsers.length === 2
-        ? receiptNoteUsers.map((user) => expenseAmountMap.get(createReceiptExpenseKey(settlementExpenseCategory, user.id)) ?? 0)
-        : undefined;
-      // 同額（精算不要）のときは返金者を入れ替えず、保存済みのユーザーを保つ（確認が消えないように）
-      const computedRefundUser = !settlementTotals
-        ? undefined
-        : settlementTotals[0] === settlementTotals[1]
-          ? receiptNoteUsers.find((user) => user.id === receiptNote.userId) ?? receiptNoteUsers[1]
-          : settlementTotals[0] < settlementTotals[1]
-            ? receiptNoteUsers[0]
-            : receiptNoteUsers[1];
-      const followsSettlement = Boolean(computedRefundUser && !receiptNote.amountLocked && !receiptNote.received);
-      const noteUser = followsSettlement && computedRefundUser
-        ? { id: computedRefundUser.id, name: receiptNoteUserNames[receiptNote.id] ?? computedRefundUser.name }
-        : { id: receiptNote.userId, name: receiptNoteUserNames[receiptNote.id] ?? receiptNote.userName };
-      const noteConfirmations = followsSettlement && computedRefundUser?.id !== receiptNote.userId
-        ? {}
-        : mergeRowConfirmations(
-            receiptNote.confirmations ?? {},
-            receiptNoteConfirmOverrides[receiptNote.id],
-            currentUser?.id,
-          );
-
-      // 未固定ノートは保存額ではなく現在の算出額に追従させる
-      let noteAmount = receiptNote.amount;
-      if (!receiptNote.amountLocked && !receiptNote.received && receiptNote.category === "diningSaving") {
-        noteAmount = computedDiningSavingAmount(receiptNote.userId, receiptNote.userName);
-      } else if (followsSettlement && settlementTotals) {
-        noteAmount = Math.round(Math.abs(settlementTotals[0] - settlementTotals[1]) / 2);
-      }
-
-      rows.push({
-        key: receiptNote.id,
-        id: receiptNote.id,
-        month: dashboardMonth,
-        category: receiptNote.category,
-        user: noteUser,
-        amount: receiptNoteAmounts[receiptNote.id] ?? noteAmount,
-        amountLocked: receiptNote.amountLocked,
-        received: receiptNote.received,
-        createdAt: receiptNote.createdAt,
-        confirmations: noteConfirmations,
-        isManual: receiptNote.source === "manual",
-      });
+    // 月切替中に前の月のデータを新しい月の明細として扱わない。
+    if (!receiptHistory || receiptHistory.month === dashboardMonth) {
+      rows.push(...buildMonthRows(dashboardMonth, savedReceiptNotes, amounts));
     }
-
-    for (const category of receiptNoteCategories) {
-      // その他カテゴリーは家賃の自動行だけを導出する（明細追加の手動行は保存済みノート側で表現される）
-      if (!category.expenseCategory) {
-        if (category.value !== "other" || !rent || rent.amount <= 0) {
-          continue;
-        }
-        // 実体化済み・削除済み（source: summary のノートが存在する月）は再導出しない
-        if (summaryNoteCategories.has(category.value)) {
-          continue;
-        }
-        const key = createReceiptNoteKey(dashboardMonth, category.value, "家賃代");
-        if (receiptNoteDeletedKeys[key]) {
-          continue;
-        }
-        rows.push({
-          key,
-          month: dashboardMonth,
-          category: category.value,
-          user: {
-            id: "rent",
-            name: receiptNoteUserNames[key] ?? "家賃代",
-          },
-          amount: receiptNoteAmounts[key] ?? rent.amount,
-          confirmations: mergeRowConfirmations(
-            {},
-            receiptNoteConfirmOverrides[key],
-            currentUser?.id,
-          ),
-          isManual: false,
-        });
-        continue;
-      }
-
-      const isDiningSaving = category.value === "diningSaving";
-
-      // 買い物・旅行の精算は @集計 と同じく「支払額が少ない側が差額の半分を返金する」1 行にする
-      if (!isDiningSaving) {
-        // 保存済みの自動集計ノートがその月の精算を表現しているときは再導出しない
-        if (
-          receiptNoteUsers.length < 2 ||
-          summaryNoteCategories.has(category.value)
-        ) {
-          continue;
-        }
-
-        const [firstUser, secondUser] = receiptNoteUsers;
-        const firstTotal =
-          expenseAmountMap.get(
-            createReceiptExpenseKey(category.expenseCategory, firstUser.id),
-          ) ?? 0;
-        const secondTotal =
-          expenseAmountMap.get(
-            createReceiptExpenseKey(category.expenseCategory, secondUser.id),
-          ) ?? 0;
-        const refundAmount = Math.round(Math.abs(firstTotal - secondTotal) / 2);
-
-        // 支払額が同額なら精算不要（@集計の「精算の必要はありません」と同じ）。
-        // 「精算不要」表示は保存済みノートが 0 円になった場合だけ
-        if (refundAmount === 0) {
-          continue;
-        }
-
-        const payer = firstTotal < secondTotal ? firstUser : secondUser;
-        const key = createReceiptNoteKey(dashboardMonth, category.value, payer.name);
-        if (receiptNoteDeletedKeys[key]) {
-          continue;
-        }
-
-        rows.push({
-          key,
-          month: dashboardMonth,
-          category: category.value,
-          user: {
-            id: payer.id,
-            name: receiptNoteUserNames[key] ?? payer.name,
-          },
-          amount: receiptNoteAmounts[key] ?? refundAmount,
-          confirmations: mergeRowConfirmations(
-            {},
-            receiptNoteConfirmOverrides[key],
-            currentUser?.id,
-          ),
-          isManual: false,
-        });
-        continue;
-      }
-
-      // 外食貯金はユーザーごとに行を作る
-      for (const user of receiptNoteUsers) {
-        const key = createReceiptNoteKey(dashboardMonth, category.value, user.name);
-        // 外食貯金は 0 円・マイナスでも常時表示するため、アクティブな保存済みノートが
-        // あるときだけ抑止する（論理削除済みノート・削除済みキーでは抑止しない）
-        if (
-          activeReceiptNoteKeys.has(`${category.value}:${user.id}`) ||
-          activeReceiptNoteKeys.has(`${category.value}:${user.name}`)
-        ) {
-          continue;
-        }
-
-        const defaultAmount = computedDiningSavingAmount(user.id, user.name);
-        const userName = receiptNoteUserNames[key] ?? user.name;
-
-        rows.push({
-          key,
-          month: dashboardMonth,
-          category: category.value,
-          user: {
-            id: user.id,
-            name: userName,
-          },
-          amount: receiptNoteAmounts[key] ?? defaultAmount,
-          confirmations: mergeRowConfirmations(
-            {},
-            receiptNoteConfirmOverrides[key],
-            currentUser?.id,
-          ),
-          isManual: false,
-        });
-      }
-    }
-
-    // 表示月より前の「その他」で、誰か 1 人でも未確認の行を繰り越して表示する
-    const carriedRows: ReceiptNoteRow[] = [];
-
-    for (const receiptNote of carriedReceiptNotes) {
-      if (!receiptNote.isActive || receiptNote.month >= dashboardMonth) {
-        continue;
-      }
-      const confirmations = mergeRowConfirmations(
-        receiptNote.confirmations ?? {},
-        receiptNoteConfirmOverrides[receiptNote.id],
-        currentUser?.id,
-      );
-      if (
-        visibleDashboardUsers.length > 0 &&
-        visibleDashboardUsers.every((user) => user.id in confirmations)
-      ) {
-        continue;
-      }
-      carriedRows.push({
-        key: receiptNote.id,
-        id: receiptNote.id,
-        month: receiptNote.month,
-        isCarried: true,
-        category: receiptNote.category,
-        user: {
-          id: receiptNote.userId,
-          name: receiptNoteUserNames[receiptNote.id] ?? receiptNote.userName,
-        },
-        amount: receiptNoteAmounts[receiptNote.id] ?? receiptNote.amount,
-        createdAt: receiptNote.createdAt,
-        confirmations,
-        isManual: receiptNote.source === "manual",
-      });
-    }
-
-    // 過去月の家賃代自動行。summary ノート（削除済み含む）がある月は再導出しない
-    if (rent && rent.amount > 0) {
-      const summaryMonths = new Set(
-        carriedReceiptNotes
-          .filter((receiptNote) => receiptNote.source === "summary")
-          .map((receiptNote) => receiptNote.month),
-      );
-      for (
-        let cursor = RECEIPT_NOTE_START_MONTH;
-        cursor < dashboardMonth;
-        cursor = shiftYearMonth(cursor, 1)
-      ) {
-        const key = createReceiptNoteKey(cursor, "other", "家賃代");
-        if (summaryMonths.has(cursor) || receiptNoteDeletedKeys[key]) {
-          continue;
-        }
-        carriedRows.push({
-          key,
-          month: cursor,
-          isCarried: true,
-          category: "other",
-          user: { id: "rent", name: receiptNoteUserNames[key] ?? "家賃代" },
-          amount: receiptNoteAmounts[key] ?? rent.amount,
-          confirmations: mergeRowConfirmations(
-            {},
-            receiptNoteConfirmOverrides[key],
-            currentUser?.id,
-          ),
-          isManual: false,
-        });
-      }
-    }
-
-    // 繰越行は元の月の古い順に、当月分より先に並べる
-    carriedRows.sort((a, b) => a.month.localeCompare(b.month));
-    rows.unshift(...carriedRows);
 
     return receiptNoteCategories.map<ReceiptNoteCategorySummary>((category) => {
       const categoryRows = rows.filter((row) => row.category === category.value);
@@ -1133,6 +1120,8 @@ export function KakeiboLiffApp() {
       };
     });
   }, [
+    budget,
+    receiptHistory,
     carriedReceiptNotes,
     computedDiningSavingAmount,
     currentUser,
@@ -2012,13 +2001,12 @@ export function KakeiboLiffApp() {
     }));
     try {
       if (row.id) {
-        const savedNote = savedReceiptNotes.find((note) => note.id === row.id);
         // 未固定ノートの確認時は、表示中の算出額と対象ユーザーを確定値として送る
         const sendsSnapshot =
           confirmed &&
           row.category !== "other" &&
-          savedNote?.amountLocked !== true &&
-          savedNote?.received !== true;
+          row.amountLocked !== true &&
+          row.received !== true;
         const result = await requestJson<ReceiptNoteMutationResult>(
           `/api/receipt-notes/${encodeURIComponent(row.id)}/confirmation`,
           {
@@ -3109,7 +3097,7 @@ export function KakeiboLiffApp() {
               month={dashboardMonth}
               isLoading={isLoadingDashboard}
               draft={receiptNoteDraft}
-              disabled={isMutating}
+              disabled={isMutating || isLoadingDashboard}
               formError={receiptNoteFormError}
               onMonthChange={changeDashboardMonth}
               onFilterChange={setReceiptNoteFilter}
@@ -3298,6 +3286,8 @@ function ReceiptNotePage({
     groupUserIds.every((id) => row.confirmations[id] != null);
 
   const allRows = summaries.flatMap((summary) => summary.rows);
+  const carriedRows = allRows.filter((row) => row.isCarried);
+  const waitingCount = carriedRows.filter(selfConfirmedOf).length;
   const rowCount = allRows.length;
   const totalAmount = summaries.reduce((sum, summary) => sum + summary.total, 0);
   const selfConfirmedCount = allRows.filter(selfConfirmedOf).length;
@@ -3518,6 +3508,15 @@ function ReceiptNotePage({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <div role="status" className="empty:hidden">
+        {carriedRows.length > 0 && (
+          <div className="grid gap-1 rounded-lg border border-primary/50 bg-primary/10 p-3 text-sm">
+            <strong>前月以前の未完了 {carriedRows.length}件</strong>
+            <span>自分が未確認 {carriedRows.length - waitingCount}件・相手の確認待ち {waitingCount}件</span>
+          </div>
+        )}
+      </div>
 
       <Tabs
         value={filter}
@@ -4024,7 +4023,9 @@ function ReceiptNoteRowItem({
       <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>受領確認</DialogTitle>
+            <DialogTitle>
+              {row.isCarried ? `${formatYearMonthLabel(row.month)}分の受領確認` : "受領確認"}
+            </DialogTitle>
             <DialogDescription>{confirmMessage}</DialogDescription>
           </DialogHeader>
           <DialogFooter>

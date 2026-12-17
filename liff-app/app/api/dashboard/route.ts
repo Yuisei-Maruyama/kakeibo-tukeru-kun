@@ -88,6 +88,7 @@ function createUnavailable(message: string): DashboardData {
     rent: null,
     receiptNotes: [],
     carriedReceiptNotes: [],
+    carriedExpenseTotals: {},
     settings: {
       monthlyBudget: 50000,
       lineGroupId: "",
@@ -471,14 +472,41 @@ async function getReceiptNotes(
   );
 }
 
-/**
- * 対象月より前（開始月以降）の「その他」ノートを取得する。繰り越し表示と
- * 過去月の家賃代自動行の再導出抑止判定に使うため、論理削除済みも含めて返す。
- * @param groupId LINE グループ ID
- * @param month 対象月（"YYYY-MM"）。この月より前のノートを返す
- * @param groupUserIds 旧データ互換の confirmations 合成に使うグループ全ユーザーの ID
- * @returns 元の月の古い順に並んだ「その他」ノート
- */
+// 支出の日付は表示月の getExpenses と同じ UTC 境界で区切る。
+async function getCarriedExpenseTotals(month: string, groupUserIds: Set<string>) {
+  const totals: DashboardData["carriedExpenseTotals"] = {};
+  if (month <= RECEIPT_NOTE_START_MONTH || !groupUserIds.size) {
+    return totals;
+  }
+
+  const snapshot = await getFirestore()
+    .collection("expenses")
+    .where("date", ">=", Timestamp.fromDate(new Date(RECEIPT_NOTE_START_MONTH + "-01T00:00:00Z")))
+    .where("date", "<", Timestamp.fromDate(new Date(month + "-01T00:00:00Z")))
+    .select("date", "category", "userId", "amount")
+    .get();
+
+  for (const doc of snapshot.docs) {
+    const expense = doc.data();
+    const userId = String(expense.userId ?? "");
+    const category = expense.category ?? "買い物費用";
+    if (!groupUserIds.has(userId) || (category !== "外食費用" && category !== "買い物費用")) {
+      continue;
+    }
+    const key = formatTimestampDate(expense.date).slice(0, 7);
+    const amount = Number(expense.amount ?? 0);
+    const entries = (totals[key] ??= []);
+    const entry = entries.find((item) => item.userId === userId && item.category === category);
+    if (entry) {
+      entry.amount += amount;
+    } else {
+      entries.push({ userId, category, amount });
+    }
+  }
+  return totals;
+}
+
+// 自動行の再導出を判定するため、確認完了・論理削除済みのノートも返す。
 async function getCarriedReceiptNotes(
   groupId: string,
   month: string,
@@ -491,7 +519,7 @@ async function getCarriedReceiptNotes(
     .get();
 
   return mapReceiptNotes(snapshot.docs, groupId, groupUserIds)
-    .filter((receiptNote) => receiptNote.category === "other")
+    .filter((receiptNote) => receiptNote.category !== "travelSettlement")
     .sort((a, b) => a.month.localeCompare(b.month));
 }
 
@@ -523,6 +551,7 @@ export async function GET(request: NextRequest) {
       rent,
       receiptNotes,
       carriedReceiptNotes,
+      carriedExpenseTotals,
     ] =
       await Promise.all([
         getExpenses(year, month, groupUserIds),
@@ -531,6 +560,7 @@ export async function GET(request: NextRequest) {
         getRent(groupId),
         getReceiptNotes(groupId, monthLabel, [...groupUserIds]),
         getCarriedReceiptNotes(groupId, monthLabel, [...groupUserIds]),
+        getCarriedExpenseTotals(monthLabel, groupUserIds),
       ]);
 
     const totals = expenses.reduce(
@@ -561,6 +591,7 @@ export async function GET(request: NextRequest) {
       rent,
       receiptNotes,
       carriedReceiptNotes,
+      carriedExpenseTotals,
       settings,
       totals,
     } satisfies DashboardData, {
