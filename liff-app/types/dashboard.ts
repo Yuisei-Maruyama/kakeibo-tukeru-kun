@@ -91,8 +91,13 @@ export type DashboardData = {
   subscriptions: DashboardSubscription[];
   rent: DashboardRent;
   receiptNotes: DashboardReceiptNote[];
-  // 対象月より前の「その他」ノート（month は元の月）。繰り越し表示に使う
+  // 繰越対象カテゴリーの過去月ノート（month は元の月）。繰り越し表示に使う
   carriedReceiptNotes: DashboardReceiptNote[];
+  carriedExpenseTotals: Record<string, {
+    userId: string;
+    category: "外食費用" | "買い物費用";
+    amount: number;
+  }[]>;
   settings: DashboardSettings;
   totals: {
     dining: number;
